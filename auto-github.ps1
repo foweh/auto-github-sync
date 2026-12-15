@@ -244,7 +244,7 @@ try {
 try {
   Set-Location -LiteralPath $RepoPath
 
-  $inside = (& $GitExe rev-parse --is-inside-work-tree 2>$null)
+  $inside = (& $GitExe rev-parse --is-inside-work-tree)
   if ($LASTEXITCODE -ne 0 -or $inside.Trim() -ne 'true') {
     throw "不是 git 仓库：$RepoPath"
   }
