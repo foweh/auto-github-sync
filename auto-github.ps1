@@ -1,40 +1,30 @@
 ﻿#requires -Version 5.1
 <#
-  auto-github-sync
-  每 N 分钟检查一次工作区内容哈希：
+  每 5 分钟检查一次工作区内容哈希。
   - 哈希没变：直接退出，不产生提交。
-  - 哈希变了：本地 git commit，再通过 GitHub API 同步到远程分支。
-  - 不依赖 git push（适合 github.com:443 被重置、api.github.com 可用的环境）。
-  - Token 只从 Windows 凭据管理器或 GITHUB_TOKEN/GH_TOKEN 读取，不写入仓库。
+  - 哈希变了：本地 git commit，再通过 GitHub API 同步到远程 main。
+  - 不依赖 git push（本机 github.com:443 会被重置，api.github.com 可用）。
+  - Token 只从 Windows 凭据管理器或 GITHUB_TOKEN 环境变量读取，不写入仓库。
 
   手动运行：
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File auto-github.ps1
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\auto-github.ps1
   试跑不提交：
-    powershell.exe -NoProfile -ExecutionPolicy Bypass -File auto-github.ps1 -DryRun
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts\auto-github.ps1 -DryRun
 #>
 [CmdletBinding()]
 param(
-  [string]$RepoPath = (Get-Location).Path,
+  [string]$RepoPath = 'H:\小程序设计\paper-ruler-miniapp',
   [string]$Owner = '',
   [string]$Repo = '',
   [string]$Branch = 'main',
-  [string]$GitExe = 'git',
-  [string]$StateRoot = '',
-  [string]$CommitName = '',
-  [string]$CommitEmail = '',
+  [string]$GitExe = 'C:\Program Files\Git\cmd\git.exe',
   [switch]$DryRun,
   [switch]$NoRemote
 )
 
 $ErrorActionPreference = 'Stop'
 
-if (-not $StateRoot) { $StateRoot = Join-Path $env:LOCALAPPDATA 'AutoGitHubSync' }
-if (-not (Test-Path -LiteralPath $RepoPath)) { throw "仓库目录不存在：$RepoPath" }
-$RepoPath = (Resolve-Path -LiteralPath $RepoPath).Path
-$stateFull = [IO.Path]::GetFullPath($StateRoot)
-if ($stateFull.TrimEnd('\') -like ($RepoPath.TrimEnd('\') + '\*')) {
-  throw "StateRoot 不能放在仓库内部（否则锁文件和日志会被自动提交）：$StateRoot"
-}
+$StateRoot = Join-Path $env:LOCALAPPDATA 'PaperRulerAutoGit'
 if (-not (Test-Path -LiteralPath $StateRoot)) {
   New-Item -ItemType Directory -Path $StateRoot -Force | Out-Null
 }
@@ -51,21 +41,6 @@ if ((Test-Path -LiteralPath $LogPath) -and ((Get-Item -LiteralPath $LogPath).Len
   Move-Item -LiteralPath $LogPath -Destination ($LogPath + '.1') -Force
 }
 
-function Resolve-GitExe {
-  param([string]$Candidate)
-  if ($Candidate -and (Test-Path -LiteralPath $Candidate)) { return $Candidate }
-  $cmd = Get-Command $Candidate -ErrorAction SilentlyContinue
-  if ($cmd) { return $cmd.Source }
-  foreach ($fallback in @(
-    'C:\Program Files\Git\cmd\git.exe',
-    'C:\Program Files (x86)\Git\cmd\git.exe'
-  )) {
-    if (Test-Path -LiteralPath $fallback) { return $fallback }
-  }
-  throw "找不到 git：$Candidate"
-}
-$GitExe = Resolve-GitExe $GitExe
-
 function Get-HttpStatus {
   param($ErrorRecord)
   try {
@@ -80,12 +55,12 @@ function Get-GitHubToken {
   if ($env:GITHUB_TOKEN) { return $env:GITHUB_TOKEN.Trim() }
   if ($env:GH_TOKEN) { return $env:GH_TOKEN.Trim() }
 
-  $typeName = 'AutoGitHubSyncCred'
+  $typeName = 'PaperRulerAutoGitCred'
   if (-not ($typeName -as [type])) {
     $source = @'
 using System;
 using System.Runtime.InteropServices;
-public class AutoGitHubSyncCred {
+public class PaperRulerAutoGitCred {
   [DllImport("advapi32.dll", SetLastError=true, CharSet=CharSet.Unicode)]
   public static extern bool CredRead(string target, int type, int flags, out IntPtr credential);
   [DllImport("advapi32.dll")]
@@ -102,19 +77,18 @@ public class AutoGitHubSyncCred {
     Add-Type -TypeDefinition $source
   }
 
-  $targets = @('git:https://github.com')
-  if ($Owner) { $targets += "git:https://$Owner@github.com" }
+  $targets = @('git:https://github.com', 'git:https://foweh@github.com')
   foreach ($target in $targets) {
     $ptr = [IntPtr]::Zero
-    if ([AutoGitHubSyncCred]::CredRead($target, 1, 0, [ref]$ptr)) {
+    if ([PaperRulerAutoGitCred]::CredRead($target, 1, 0, [ref]$ptr)) {
       try {
-        $cred = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [type]'AutoGitHubSyncCred+CREDENTIAL')
+        $cred = [Runtime.InteropServices.Marshal]::PtrToStructure($ptr, [type]'PaperRulerAutoGitCred+CREDENTIAL')
         $bytes = New-Object byte[] $cred.CredentialBlobSize
         [Runtime.InteropServices.Marshal]::Copy($cred.CredentialBlob, $bytes, 0, $bytes.Length)
         $token = [Text.Encoding]::Unicode.GetString($bytes).Trim([char]0)
         if ($token) { return $token }
       } finally {
-        [AutoGitHubSyncCred]::CredFree($ptr)
+        [PaperRulerAutoGitCred]::CredFree($ptr)
       }
     }
   }
@@ -146,7 +120,7 @@ function Invoke-GitHub {
 function Test-TextFile {
   param([string]$Path)
   $ext = [IO.Path]::GetExtension($Path).ToLowerInvariant()
-  return @('.js', '.json', '.wxml', '.wxss', '.md', '.ps1', '.cmd', '.bat', '.yml', '.yaml', '.txt', '.html', '.css', '.py', '.sh', '.xml', '.csv', '.ts', '.tsx', '.vue', '.go', '.rs', '.java', '.c', '.h', '.cpp') -contains $ext
+  return @('.js', '.json', '.wxml', '.wxss', '.md', '.ps1', '.cmd', '.bat', '.yml', '.yaml', '.txt', '.html', '.css', '.py', '.sh', '.xml', '.csv') -contains $ext
 }
 
 function Get-GitBlobBytes {
@@ -155,25 +129,23 @@ function Get-GitBlobBytes {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $GitExe
   $psi.Arguments = "cat-file blob $Sha"
+  $psi.WorkingDirectory = $RepoPath
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
   $process = [System.Diagnostics.Process]::Start($psi)
   $memory = New-Object System.IO.MemoryStream
-  $process.StandardOutput.BaseStream.CopyTo($memory)
-  $stderr = $process.StandardError.ReadToEnd()
+  # 必须并发读 stdout/stderr，否则 stderr 写满管道后 git 会阻塞，父进程等 stdout 也一起卡死。
+  $copyTask = $process.StandardOutput.BaseStream.CopyToAsync($memory)
+  $stderrTask = $process.StandardError.ReadToEndAsync()
   $process.WaitForExit()
+  $copyTask.Wait()
+  $stderr = $stderrTask.Result
   if ($process.ExitCode -ne 0) {
     throw "git cat-file 失败：$Sha $stderr"
   }
   return $memory.ToArray()
-}
-
-function Get-GitBlobSize {
-  param([string]$Sha)
-  $text = Invoke-GitUtf8 -GitArgs @('cat-file', '-s', $Sha)
-  return [int64]$text.Trim()
 }
 
 function Invoke-GitUtf8 {
@@ -182,19 +154,24 @@ function Invoke-GitUtf8 {
   $psi = New-Object System.Diagnostics.ProcessStartInfo
   $psi.FileName = $GitExe
   $psi.Arguments = ($GitArgs -join ' ')
+  $psi.WorkingDirectory = $RepoPath
   $psi.RedirectStandardOutput = $true
   $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+  $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
   $psi.UseShellExecute = $false
   $psi.CreateNoWindow = $true
   $process = [System.Diagnostics.Process]::Start($psi)
-  $memory = New-Object System.IO.MemoryStream
-  $process.StandardOutput.BaseStream.CopyTo($memory)
-  $stderr = $process.StandardError.ReadToEnd()
+  # 并发读两个流：git 的 CRLF 警告会持续写 stderr，串行读会死锁。
+  $stdoutTask = $process.StandardOutput.ReadToEndAsync()
+  $stderrTask = $process.StandardError.ReadToEndAsync()
   $process.WaitForExit()
+  $stdout = $stdoutTask.Result
+  $stderr = $stderrTask.Result
   if ($process.ExitCode -ne 0) {
     throw "git $($GitArgs -join ' ') 失败：$stderr"
   }
-  return [Text.Encoding]::UTF8.GetString($memory.ToArray())
+  return $stdout
 }
 
 function Assert-NoSecrets {
@@ -242,15 +219,17 @@ try {
 }
 
 try {
+  if (-not (Test-Path -LiteralPath $RepoPath)) { throw "仓库目录不存在：$RepoPath" }
+  if (-not (Test-Path -LiteralPath $GitExe)) { throw "找不到 git.exe：$GitExe" }
   Set-Location -LiteralPath $RepoPath
 
-  $inside = (& $GitExe rev-parse --is-inside-work-tree)
+  $inside = (& $GitExe rev-parse --is-inside-work-tree 2>$null)
   if ($LASTEXITCODE -ne 0 -or $inside.Trim() -ne 'true') {
     throw "不是 git 仓库：$RepoPath"
   }
 
   $remoteUrl = ''
-  try { $remoteUrl = (& $GitExe config --get remote.origin.url) } catch { }
+  try { $remoteUrl = (& $GitExe remote get-url origin 2>$null) } catch { }
   if ((-not $Owner) -or (-not $Repo)) {
     if ($remoteUrl -match 'github\.com[:/]([^/]+)/(.+?)(?:\.git)?$') {
       $Owner = $Matches[1]
@@ -259,12 +238,7 @@ try {
   }
   if ((-not $Owner) -or (-not $Repo)) { throw '无法识别 GitHub owner/repo，请传 -Owner 和 -Repo。' }
 
-  if (-not $CommitName) { $CommitName = $Owner }
-  if (-not $CommitEmail) { $CommitEmail = "$Owner@users.noreply.github.com" }
-
-  $safeOwner = $Owner -replace '[^\w.-]', '_'
-  $safeRepo = $Repo -replace '[^\w.-]', '_'
-  $StatePath = Join-Path $StateRoot ("state-{0}-{1}.json" -f $safeOwner, $safeRepo)
+  $StatePath = Join-Path $StateRoot ("state-{0}-{1}.json" -f $Owner, $Repo)
   $state = $null
   if (Test-Path -LiteralPath $StatePath) {
     try { $state = Get-Content -LiteralPath $StatePath -Raw | ConvertFrom-Json } catch { $state = $null }
@@ -276,27 +250,23 @@ try {
   $tree = (& $GitExe write-tree).Trim()
   if ($LASTEXITCODE -ne 0 -or -not $tree) { throw 'git write-tree 失败。' }
 
-  if ($state -and $state.tree -eq $tree -and ($NoRemote -or $state.remoteCommit)) {
+  if ($state -and $state.tree -eq $tree) {
     Write-Log "无变化（tree $($tree.Substring(0,8))），跳过。"
     exit 0
   }
 
-  $hasHead = $true
-  & $GitExe rev-parse --verify --quiet HEAD | Out-Null
-  if ($LASTEXITCODE -ne 0) { $hasHead = $false }
-
-  if ($hasHead) {
-    $changed = ((Invoke-GitUtf8 -GitArgs @('-c', 'core.quotepath=false', 'diff', '--cached', '--name-only', '-z', 'HEAD')) -split "`0") | Where-Object { $_ }
-  } else {
-    $changed = ((Invoke-GitUtf8 -GitArgs @('-c', 'core.quotepath=false', 'ls-files', '-z')) -split "`0") | Where-Object { $_ }
-  }
-  $changed = $changed | Sort-Object -Unique
+  $changed = @()
+  $changed += ((Invoke-GitUtf8 -GitArgs @('diff', '--name-only')) -split "`r?`n")
+  $changed += ((Invoke-GitUtf8 -GitArgs @('diff', '--cached', '--name-only')) -split "`r?`n")
+  $changed += ((Invoke-GitUtf8 -GitArgs @('ls-files', '-o', '--exclude-standard')) -split "`r?`n")
+  $changed = $changed | Where-Object { $_ } | Sort-Object -Unique
 
   Write-Log ("检测到变化：{0} 个文件（tree {1}）" -f $changed.Count, $tree.Substring(0,8))
   foreach ($rel in $changed | Select-Object -First 20) { Write-Log "  · $rel" }
 
   Assert-NoSecrets -Files $changed
 
+  # 超过 50MB 的文件会让 GitHub API 变慢甚至失败，先拦下来。
   foreach ($rel in $changed) {
     $full = Join-Path $RepoPath ($rel -replace '/', '\')
     if (Test-Path -LiteralPath $full) {
@@ -305,12 +275,10 @@ try {
     }
   }
 
-  $headTree = ''
-  $localHead = ''
-  if ($hasHead) {
-    $headTree = (& $GitExe rev-parse --verify --quiet 'HEAD^{tree}').Trim()
-    $localHead = (& $GitExe rev-parse --verify --quiet HEAD).Trim()
-  }
+  $headTree = (& $GitExe rev-parse 'HEAD^{tree}' 2>$null).Trim()
+  if ($LASTEXITCODE -ne 0) { $headTree = '' }
+  $localHead = (& $GitExe rev-parse HEAD 2>$null).Trim()
+  if ($LASTEXITCODE -ne 0) { $localHead = '' }
 
   $message = "auto: $(Get-Date -Format 'yyyy-MM-dd HH:mm') ($($changed.Count) files)"
 
@@ -320,7 +288,7 @@ try {
   }
 
   if ($headTree -ne $tree) {
-    & $GitExe -c "user.name=$CommitName" -c "user.email=$CommitEmail" commit -m $message | Out-Null
+    & $GitExe -c user.name=foweh -c user.email=foweh@users.noreply.github.com commit -m $message | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'git commit 失败。' }
     $localHead = (& $GitExe rev-parse HEAD).Trim()
     Write-Log "本地已提交：$localHead"
@@ -329,7 +297,6 @@ try {
   }
 
   if ($NoRemote) {
-    Save-State -Tree $tree -RemoteCommit '' -LocalHead $localHead
     Write-Log 'NoRemote：只做本地提交，不同步远程。'
     exit 0
   }
@@ -337,7 +304,7 @@ try {
   $token = Get-GitHubToken
   $Headers = @{
     Authorization = "token $token"
-    'User-Agent' = 'auto-github-sync'
+    'User-Agent' = 'paper-ruler-auto-github'
     Accept = 'application/vnd.github+json'
   }
   $ApiBase = "https://api.github.com/repos/$Owner/$Repo"
@@ -346,28 +313,27 @@ try {
   try {
     $ref = Invoke-GitHub -Method GET -Path "/git/ref/heads/$Branch"
   } catch {
-    $status = Get-HttpStatus $_
-    if ($status -eq 409) {
-      # GitHub 的空仓库不允许通过 API 直接写首个 blob/commit，必须先在网页初始化。
-      throw '远程仓库是空的。请先在 GitHub 网页点 “Add a README” 初始化仓库，或新建仓库时勾选 “Add a README file”，然后再运行本脚本。'
-    } elseif ($status -eq 404) {
-      Write-Log '远程分支不存在，先初始化 README。'
-      $readmePath = Join-Path $RepoPath 'README.md'
-      $readmeText = if (Test-Path -LiteralPath $readmePath) { Get-Content -LiteralPath $readmePath -Raw } else { "# $Repo" }
-      $readmeB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($readmeText))
-      Invoke-GitHub -Method PUT -Path '/contents/README.md' -Body @{
-        message = 'chore: init repository'
-        content = $readmeB64
-      } | Out-Null
-      $ref = Invoke-GitHub -Method GET -Path "/git/ref/heads/$Branch"
-    } else {
-      throw
-    }
+    if ((Get-HttpStatus $_) -ne 404) { throw }
+    Write-Log '远程分支不存在，先初始化 README。'
+    $readmePath = Join-Path $RepoPath 'README.md'
+    $readmeText = if (Test-Path -LiteralPath $readmePath) { Get-Content -LiteralPath $readmePath -Raw } else { "# $Repo" }
+    $readmeB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($readmeText))
+    Invoke-GitHub -Method PUT -Path '/contents/README.md' -Body @{
+      message = 'chore: init repository'
+      content = $readmeB64
+    } | Out-Null
+    $ref = Invoke-GitHub -Method GET -Path "/git/ref/heads/$Branch"
   }
 
   $remoteHead = $ref.object.sha
   if ($state -and $state.remoteCommit -and $remoteHead -ne $state.remoteCommit) {
-    throw "远程 $Branch 已被别处修改（期望 $($state.remoteCommit.Substring(0,8))，实际 $($remoteHead.Substring(0,8))），已停止，避免覆盖。"
+    # 远程可能被手动 push 过。只要远程提交已经在本地历史里，就可以安全继续；
+    # 只有远程出现本地没有的提交时才停下，避免覆盖别人的改动。
+    & $GitExe merge-base --is-ancestor $remoteHead HEAD 2>$null
+    if ($LASTEXITCODE -ne 0) {
+      throw "远程 main 已被别处修改（期望 $($state.remoteCommit.Substring(0,8))，实际 $($remoteHead.Substring(0,8))），且本地不包含该提交，已停止，避免覆盖。"
+    }
+    Write-Log "远程 main 已前进到 $($remoteHead.Substring(0,8))，本地已包含该提交，继续同步。"
   }
 
   $remoteCommit = Invoke-GitHub -Method GET -Path "/git/commits/$remoteHead"
@@ -399,8 +365,6 @@ try {
     if ($type -ne 'blob') { continue }
 
     if ($remoteMap[$rel] -ne $sha) {
-      $size = Get-GitBlobSize -Sha $sha
-      if ($size -gt 50MB) { throw "文件超过 50MB，已停止：$rel（$([math]::Round($size/1MB,1)) MB）" }
       Write-Log "  上传 $rel"
       $content = [Convert]::ToBase64String((Get-GitBlobBytes -Sha $sha))
       $blob = Invoke-GitHub -Method POST -Path '/git/blobs' -Body @{
@@ -429,8 +393,8 @@ try {
     message = $message
     tree = $newTree.sha
     parents = @($remoteHead)
-    author = @{ name = $CommitName; email = $CommitEmail }
-    committer = @{ name = $CommitName; email = $CommitEmail }
+    author = @{ name = 'foweh'; email = 'foweh@users.noreply.github.com' }
+    committer = @{ name = 'foweh'; email = 'foweh@users.noreply.github.com' }
   }
   Invoke-GitHub -Method PATCH -Path "/git/refs/heads/$Branch" -Body @{ sha = $commit.sha; force = $true } | Out-Null
 
