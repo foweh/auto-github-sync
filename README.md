@@ -17,6 +17,8 @@
 
 要求：Windows 10/11、PowerShell 5.1+、Git、已登录过 GitHub（凭据管理器里有 `git:https://github.com`）。
 
+> 远程仓库必须已经有一个初始提交（新建仓库时勾选 “Add a README file”）。GitHub 不允许通过 API 往完全空的仓库写第一个提交。
+
 ```powershell
 # 1. 进入你的项目目录
 cd D:\code\my-project

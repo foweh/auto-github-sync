@@ -348,29 +348,8 @@ try {
   } catch {
     $status = Get-HttpStatus $_
     if ($status -eq 409) {
-      # 空仓库：GET ref 返回 409，Contents API 也不能直接建首个文件；用 Git Data API 建初始提交。
-      Write-Log '远程是空仓库，先创建初始提交。'
-      $readmePath = Join-Path $RepoPath 'README.md'
-      $readmeText = if (Test-Path -LiteralPath $readmePath) { Get-Content -LiteralPath $readmePath -Raw } else { "# $Repo" }
-      $initBlob = Invoke-GitHub -Method POST -Path '/git/blobs' -Body @{
-        content = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($readmeText))
-        encoding = 'base64'
-      }
-      $initTree = Invoke-GitHub -Method POST -Path '/git/trees' -Body @{
-        tree = @(@{ path = 'README.md'; mode = '100644'; type = 'blob'; sha = $initBlob.sha })
-      }
-      $initCommit = Invoke-GitHub -Method POST -Path '/git/commits' -Body @{
-        message = 'chore: init repository'
-        tree = $initTree.sha
-        parents = @()
-        author = @{ name = $CommitName; email = $CommitEmail }
-        committer = @{ name = $CommitName; email = $CommitEmail }
-      }
-      Invoke-GitHub -Method POST -Path '/git/refs' -Body @{
-        ref = "refs/heads/$Branch"
-        sha = $initCommit.sha
-      } | Out-Null
-      $ref = Invoke-GitHub -Method GET -Path "/git/ref/heads/$Branch"
+      # GitHub 的空仓库不允许通过 API 直接写首个 blob/commit，必须先在网页初始化。
+      throw '远程仓库是空的。请先在 GitHub 网页点 “Add a README” 初始化仓库，或新建仓库时勾选 “Add a README file”，然后再运行本脚本。'
     } elseif ($status -eq 404) {
       Write-Log '远程分支不存在，先初始化 README。'
       $readmePath = Join-Path $RepoPath 'README.md'
